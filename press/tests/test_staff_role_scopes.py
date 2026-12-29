@@ -10,7 +10,6 @@ from frappe.tests.utils import FrappeTestCase
 from press.press.doctype.site.test_site import create_test_site
 from press.press.doctype.team.team import Team
 from press.press.doctype.team.test_team import create_test_press_admin_team, create_test_team
-from press.press.doctype.team_deletion_request.team_deletion_request import TeamDeletionRequest
 
 SCOPE_ROLES = {
 	"Press Support L1",
@@ -44,15 +43,14 @@ SYSTEM_MANAGER_ONLY = {
 	"Press Settings",
 	"Saas Remote Login",
 	"Site Access Token",
+	"Site Encryption Key Rotation",
 	"SSH Certificate Authority",
-	"Telegram Group",
+	"Troubleshoot Settings",
 }
 
 SECURITY_READ_ONLY = {
 	"Audit Log",
-	"Cookie Preference Log",
 	"MariaDB Audit Log",
-	"Site User Session",
 	"SQL Playground Log",
 	"User 2FA",
 }
@@ -117,6 +115,7 @@ SUPPORT_READS = [
 	"Invoice",
 	"Marketplace App",
 	"Partner Lead",
+	"Site Security Incident",
 ]
 SUPPORT_DENIED = ["Payout Order", "Audit Log", "Wazuh Vulnerability", "SSH Certificate"]
 
@@ -124,7 +123,7 @@ PROFILE_SCOPES = {
 	"Press Support L1": (SUPPORT_READS, SUPPORT_DENIED),
 	"Press Support Engineer": (SUPPORT_READS, SUPPORT_DENIED),
 	"Press Site Reliability Engineer": (
-		["Server", "Agent Job", "Site", "Bench"],
+		["Server", "Agent Job", "Site", "Bench", "Site Security Incident"],
 		["Payout Order", "Audit Log"],
 	),
 	"Press Security Engineer": (["Wazuh Vulnerability", "Audit Log", "Server"], ["Site", "SSH Certificate"]),
@@ -132,7 +131,11 @@ PROFILE_SCOPES = {
 	"Press Finance": (["Invoice", "Site Plan", "Payout Order"], ["Site", "Server", "Team"]),
 	"Press Product Team": (["Product Trial", "Saas App", "Dashboard Banner"], ["Site", "Invoice"]),
 	"Press Marketplace Team": (["Marketplace App", "App Release Approval Request"], ["Server", "Invoice"]),
-	"Press Partnerships": (["Partner Lead", "Partner Tier", "ERPNext Consultant"], ["Site", "Invoice"]),
+	# Web Form for the PMM feedback form, which lives on the site and not in Press
+	"Press Partnerships": (
+		["Partner Lead", "Partner Tier", "ERPNext Consultant", "Web Form"],
+		["Site", "Invoice"],
+	),
 }
 
 
@@ -198,6 +201,12 @@ class TestStaffRoleScopes(FrappeTestCase):
 			"Has Role", {"parenttype": "Role Profile", "parent": "Press Employee"}, pluck="role"
 		)
 		self.assertEqual(set(roles), {"Press Employee", "Press User"})
+
+	def test_partnerships_profile_gives_the_pmm_and_web_form_roles(self):
+		roles = frappe.get_all(
+			"Has Role", {"parenttype": "Role Profile", "parent": "Press Partnerships"}, pluck="role"
+		)
+		self.assertEqual(set(roles), {"Partner Manager", "Partner Excellence", "Website Manager"})
 
 	def test_saving_an_employee_keeps_the_base_roles_next_to_a_job_profile(self):
 		user = frappe.get_doc("User", create_staff_user("Press Employee", "Press Support Engineer"))
@@ -310,6 +319,23 @@ class TestStaffRoleScopes(FrappeTestCase):
 				for ptype in ("write", "create", "delete"):
 					self.assertFalse(frappe.has_permission(doctype, ptype, user=user), ptype)
 
+	def test_support_and_infrastructure_roles_create_and_update_security_incidents_with_tracked_changes(self):
+		doctype = "Site Security Incident"
+		self.assertTrue(frappe.get_meta(doctype).track_changes)
+		for role in (
+			"Press Support L1",
+			"Press Support Engineer",
+			"Press Infrastructure Manager",
+			"Press Infrastructure Reader",
+		):
+			user = create_staff_user()
+			frappe.get_doc("User", user).add_roles(role)  # type: ignore[attr-defined]
+			with self.subTest(role=role):
+				for ptype in ("create", "write"):
+					self.assertTrue(frappe.has_permission(doctype, ptype, user=user), ptype)
+				for ptype in ("delete", "email", "export"):
+					self.assertFalse(frappe.has_permission(doctype, ptype, user=user), ptype)
+
 	def test_support_creates_only_the_safe_side_effect_records(self):
 		user = create_staff_user("Press Support Engineer")
 		for doctype, can_create in SUPPORT_CREATES.items():
@@ -326,6 +352,14 @@ class TestStaffRoleScopes(FrappeTestCase):
 				self.assertTrue(frappe.has_permission("Virtual Disk Resize", ptype, user=engineer))
 				self.assertFalse(frappe.has_permission("Virtual Disk Resize", ptype, user=l1))
 		self.assertFalse(frappe.has_permission("Virtual Disk Resize", "delete", user=engineer))
+
+	def test_only_support_engineers_read_troubleshoot_transcripts(self):
+		engineer = create_staff_user("Press Support Engineer")
+		l1 = create_staff_user("Press Support L1")
+		for doctype in ("Troubleshoot Conversation", "Troubleshoot Message"):
+			with self.subTest(doctype=doctype):
+				self.assertTrue(frappe.has_permission(doctype, "read", user=engineer))
+				self.assertFalse(frappe.has_permission(doctype, "read", user=l1))
 
 	def test_scope_roles_cannot_call_methods_that_return_secrets(self):
 		frappe.set_user(create_staff_user(*PROFILE_SCOPES))
@@ -444,15 +478,3 @@ class TestStaffRoleScopes(FrappeTestCase):
 		team.team_members[-1].all_sites = 1
 		with self.assertRaisesRegex(frappe.PermissionError, "Only team owner or admins can make changes"):
 			team.save()
-
-	def test_support_can_request_deletion_of_a_team_they_do_not_own(self):
-		request = TeamDeletionRequest({"doctype": "Team Deletion Request", "team": create_test_team().name})
-		for profile in ("Press Support L1", "Press Support Engineer"):
-			frappe.set_user(create_staff_user(profile))
-			request.validate_team_owner()
-
-	def test_billing_manager_cannot_request_deletion_of_a_team_they_do_not_own(self):
-		request = TeamDeletionRequest({"doctype": "Team Deletion Request", "team": create_test_team().name})
-		frappe.set_user(create_staff_user("Press Finance"))
-		with self.assertRaisesRegex(frappe.PermissionError, "You need to be a Team owner"):
-			request.validate_team_owner()

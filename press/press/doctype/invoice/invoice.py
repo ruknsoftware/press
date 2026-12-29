@@ -10,7 +10,7 @@ import razorpay
 import stripe
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import cint, flt, getdate, now
+from frappe.utils import flt, getdate, now
 from frappe.utils.data import fmt_money
 
 from press.access.staff_roles import needs_staff_role
@@ -19,6 +19,8 @@ from press.api.client import dashboard_whitelist
 from press.guards import role_guard
 from press.press.doctype.auto_scale_record.auto_scale_record import calculate_secondary_server_price
 from press.press.doctype.communication_info.communication_info import get_communication_info
+from press.press.doctype.invoice_item.invoice_item import get_item_description
+from press.press.doctype.payment_due_extension.payment_due_extension import settle_payment_due_extension
 from press.utils import get_current_team, log_error
 from press.utils.billing import (
 	convert_stripe_money,
@@ -33,6 +35,8 @@ from press.utils.telemetry import capture_pulse
 
 if typing.TYPE_CHECKING:
 	from press.press.doctype.usage_record.usage_record import UsageRecord
+
+PARTNER_DISCOUNT_NOTE = "New Partner Discount"
 
 
 class Invoice(Document):
@@ -262,11 +266,29 @@ class Invoice(Document):
 			if partner_level == "Entry" and certificates < 2:
 				discount_percent = 0
 
-			for item in self.items:
-				if item.document_type in ("Site", "Server", "Database Server", "Cluster"):
-					item.discount_percentage = discount_percent
+			for item in self.partner_discountable_items():
+				item.discount_percentage = discount_percent
 
-			self.discount_note = "New Partner Discount"
+			self.discount_note = PARTNER_DISCOUNT_NOTE
+		else:
+			self.remove_partner_discounts()
+
+	def partner_discountable_items(self):
+		return [
+			item
+			for item in self.items
+			if item.document_type in ("Site", "Server", "Database Server", "Cluster")
+		]
+
+	def remove_partner_discounts(self):
+		"""Drop the partner discount once the team is no longer an active partner.
+		Only Draft invoices change, so an invoice already sent to the customer keeps its amount."""
+		if self.status != "Draft" or self.discount_note != PARTNER_DISCOUNT_NOTE:
+			return
+
+		for item in self.partner_discountable_items():
+			item.discount_percentage = 0
+		self.discount_note = None
 
 	def validate(self):
 		self.validate_team()
@@ -384,21 +406,12 @@ class Invoice(Document):
 		self.ensure_next_invoice_exists()
 
 	def unsuspend_sites_if_applicable(self):
-		if (
-			frappe.db.count(
-				"Invoice",
-				{
-					"status": "Unpaid",
-					"team": self.team,
-					"type": "Subscription",
-					"docstatus": ("<", 2),
-				},
-			)
-			== 0
-		):
-			# unsuspend sites only if all invoices are paid
-			team = frappe.get_cached_doc("Team", self.team)
-			team.unsuspend_sites(f"Invoice {self.name} Payment Successful.")
+		team = frappe.get_cached_doc("Team", self.team)
+		if team.owes_subscription_invoices():
+			return
+		team.unsuspend_sites(f"Invoice {self.name} Payment Successful.")
+		# Also ends the team's running payment due extension as Paid
+		settle_payment_due_extension(self.team)
 
 	def calculate_total(self):
 		total = 0
@@ -898,24 +911,7 @@ class Invoice(Document):
 	def update_item_descriptions(self):
 		for item in self.items:
 			if not item.description:
-				how_many_days = f"{cint(item.quantity)} day{'s' if item.quantity > 1 else ''}"
-				if item.document_type == "Site" and item.plan:
-					site_name = item.document_name.split(".archived")[0]
-					plan = frappe.get_cached_value("Site Plan", item.plan, "plan_title")
-					item.description = f"{site_name} active for {how_many_days} on {plan} plan"
-				elif item.document_type in ["Server", "Database Server"]:
-					server_title = frappe.get_cached_value(item.document_type, item.document_name, "title")
-					if item.plan == "Add-on Storage plan":
-						item.description = f"{server_title} Storage Add-on for {how_many_days}"
-					else:
-						item.description = f"{server_title} active for {how_many_days}"
-				elif item.document_type == "Server Snapshot":
-					item.description = f"{item.document_name} stored for {how_many_days}"
-				elif item.document_type == "Marketplace App":
-					app_title = frappe.get_cached_value("Marketplace App", item.document_name, "title")
-					item.description = f"Marketplace app {app_title} active for {how_many_days}"
-				else:
-					item.description = "Prepaid Credits"
+				item.description = get_item_description(item)
 
 	def is_auto_scale_invoice_item(self, usage_record: UsageRecord) -> bool:
 		"""Check if this a secondary server usage record"""

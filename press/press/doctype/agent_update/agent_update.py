@@ -45,6 +45,7 @@ class AgentUpdate(Document):
 		default_rollback_commit: DF.Data | None
 		end: DF.Datetime | None
 		exclude_self_hosted_servers: DF.Check
+		kill_running_jobs: DF.Check
 		no_of_servers_to_update_initially: DF.Int
 		paused_due_to_test_mode: DF.Check
 		proxy_server: DF.Check
@@ -225,12 +226,18 @@ class AgentUpdate(Document):
 		)
 		frappe.msgprint("Splitting updates queued in background.")
 
-	def _split_updates(self, no_of_batches: int):
+	def _split_updates(self, no_of_batches: int):  # noqa: C901
 		frappe.db.get_value(self.doctype, self.name, "name", for_update=True)
 
-		if self.status != "Pending":
+		if self.status not in ("Pending", "Paused"):
 			frappe.throw(
-				"Updates can only be split while the status is Pending. This update has already started, so it can no longer be split."
+				f"You can split this update only when it is Pending or Paused. It is {self.status} now."
+			)
+
+		current = self.current_agent_update_to_process
+		if current and current.status != "Pending":
+			frappe.throw(
+				f"The update on {current.server} is still in progress. Wait for it to finish, then split again."
 			)
 
 		if not self.servers:
@@ -267,6 +274,7 @@ class AgentUpdate(Document):
 					"default_rollback_commit": self.default_rollback_commit,
 					"end": self.end,
 					"exclude_self_hosted_servers": self.exclude_self_hosted_servers,
+					"kill_running_jobs": self.kill_running_jobs,
 					"no_of_servers_to_update_initially": 0,
 					"proxy_server": self.proxy_server,
 					"repo": self.repo,
@@ -309,6 +317,10 @@ class AgentUpdate(Document):
 					"parent": new_agent_updates[i],
 				},
 			)
+
+		# The rows moved without a save, so a form opened before the split still holds all of them.
+		# Change modified so that a save from that form fails, instead of moving the rows back.
+		frappe.db.set_value(self.doctype, self.name, "modified", frappe.utils.now())
 
 		frappe.msgprint(f"Agent Update has been split into {no_of_batches} batches")
 
@@ -424,9 +436,9 @@ class AgentUpdate(Document):
 
 	@frappe.whitelist()
 	def execute(self):
-		if self.status not in ["Pending", "Running"]:
+		if self.status not in ["Pending", "Running", "Paused"]:
 			frappe.throw(
-				"This update can only be executed while it is Pending or Running. It has already finished, so there's nothing to execute."
+				f"You can start this update only when it is Pending, Running or Paused. It is {self.status} now."
 			)
 
 		if self._process_next_step():
@@ -645,10 +657,16 @@ class AgentUpdate(Document):
 				"agent_repository_url": self.agent_repository_url,
 				"agent_repository_branch_or_commit_ref": commit,
 				"agent_update_args": self.agent_update_args,
+				"kill_running_jobs": bool_to_str(self.restart_rq_workers and self.kill_running_jobs),
 			},
 			server=server_doc,
 			user=server_doc._ssh_user(),
 			port=server_doc._ssh_port(),
+			secrets={
+				"agent_github_access_token": frappe.db.get_single_value(
+					"Press Settings", "agent_github_access_token"
+				)
+			},
 		)
 
 		play_field = "rollback_ansible_play" if is_rollback else "update_ansible_play"
@@ -688,7 +706,7 @@ class AgentUpdate(Document):
 
 	@property
 	def github_access_token_header(self):
-		github_access_token = frappe.get_cached_value("Press Settings", None, "github_access_token")
+		github_access_token = frappe.db.get_single_value("Press Settings", "agent_github_access_token")
 		if not github_access_token:
 			return {}
 

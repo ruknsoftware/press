@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 import frappe
 from frappe.core.utils import find
+from frappe.database.database import Database
 from frappe.tests.utils import FrappeTestCase
 
 from press.agent import Agent
@@ -97,6 +98,9 @@ def create_test_release_group(
 	return release_group
 
 
+# Builds and archives commit, which would keep release groups that later list tests count.
+# Patch the base class: Frappe 16 connects with mysqlclient, not PyMySQL.
+@patch.object(Database, "commit", Mock())
 @patch.object(AppSource, "create_release", create_test_app_release)
 class TestReleaseGroup(FrappeTestCase):
 	def setUp(self):
@@ -128,6 +132,37 @@ class TestReleaseGroup(FrappeTestCase):
 		group.append("common_site_config_table", {"key": "test_ratio", "value": 1.5, "type": "Number"})
 		group.save()
 		self.assertEqual(json.loads(group.common_site_config)["test_ratio"], 1.5)
+
+	def test_new_group_gets_the_pulse_key_of_press_settings_from_version_15(self):
+		frappe.db.set_single_value("Press Settings", "pulse_api_key", "test-pulse-key")
+		app = create_test_app()
+
+		group = create_test_release_group([app], frappe_version="Version 15")
+		self.assertEqual(json.loads(group.common_site_config)["pulse_api_key"], "test-pulse-key")
+
+		older_group = create_test_release_group([app], frappe_version="Version 14")
+		self.assertNotIn("pulse_api_key", json.loads(older_group.common_site_config))
+
+	def test_older_group_gets_the_pulse_key_once_when_it_is_saved(self):
+		frappe.db.set_single_value("Press Settings", "pulse_api_key", "")
+		group = create_test_release_group([create_test_app()], frappe_version="Version 15")
+		self.assertNotIn("pulse_api_key", json.loads(group.common_site_config))
+
+		frappe.db.set_single_value("Press Settings", "pulse_api_key", "test-pulse-key")
+		group.save()
+		group.reload()
+		group.save()
+		keys = [row.value for row in group.common_site_config_table if row.key == "pulse_api_key"]
+		self.assertEqual(keys, ["test-pulse-key"])
+
+	def test_saving_a_group_keeps_its_own_pulse_key(self):
+		frappe.db.set_single_value("Press Settings", "pulse_api_key", "")
+		group = create_test_release_group([create_test_app()], frappe_version="Version 15")
+		group.append("common_site_config_table", {"key": "pulse_api_key", "value": "own", "type": "String"})
+		frappe.db.set_single_value("Press Settings", "pulse_api_key", "test-pulse-key")
+		group.save()
+		keys = [row.value for row in group.common_site_config_table if row.key == "pulse_api_key"]
+		self.assertEqual(keys, ["own"])
 
 	def test_get_doc_reports_no_commit_time_when_group_has_no_active_bench(self):
 		group = create_test_release_group([create_test_app()])
@@ -707,9 +742,9 @@ class TestReleaseGroup(FrappeTestCase):
 
 		with (
 			self.assertRaisesRegex(frappe.ValidationError, "Not enough space on server"),
-			patch.object(BaseServer, "free_space", mock_free_space(space_required=7 * 1024**3)),
+			patch.object(BaseServer, "free_space", mock_free_space(space_required=6 * 1024**3)),
 			patch.object(Agent, "get", mock_image_size(5)),
-		):  # 7 GiB free fits a 5 GiB image, but not 1.5x of it for the sites copy
+		):  # 6 GiB free fits a 5 GiB image, but not 1.25x of it for the sites copy
 			test_release_group.check_app_server_storage()
 
 	@patch.object(AgentJob, "enqueue_http_request", new=Mock())
