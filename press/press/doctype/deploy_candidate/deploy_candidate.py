@@ -46,6 +46,9 @@ DISTUTILS_SUPPORTED_VERSION = semantic_version.SimpleSpec("<3.12")
 if typing.TYPE_CHECKING:
 	from press.press.doctype.deploy_candidate_build.deploy_candidate_build import DeployCandidateBuild
 	from press.press.doctype.release_group.release_group import ReleaseGroup
+	from press.press.doctype.ssh_certificate_authority.ssh_certificate_authority import (
+		SSHCertificateAuthority,
+	)
 
 
 class DeployCandidate(Document):
@@ -488,6 +491,18 @@ class DeployCandidate(Document):
 			order_by="idx",
 		)
 
+	def renew_certificate(self, certificate_authority: SSHCertificateAuthority):
+		"""Replace the keys with which the proxy enters the benches of this candidate."""
+		keys = certificate_authority.create_user_keys(self.name, [self.group])
+		# `save` would write the whole keys to the Version log
+		self.db_set(
+			{
+				"user_private_key": keys["id_rsa"],
+				"user_public_key": keys["id_rsa.pub"],
+				"user_certificate": keys["id_rsa-cert.pub"],
+			}
+		)
+
 	def get_certificate(self):
 		return {
 			"id_rsa": self.user_private_key,
@@ -640,6 +655,14 @@ class DeployCandidate(Document):
 		)
 		if site_group_deploy:
 			frappe.db.set_value("Site Group Deploy", site_group_deploy, "status", "Bench Deploy Failed")
+
+	def _cancel_version_upgrade_if_exists(self):
+		version_upgrade = frappe.db.get_value(
+			"Version Upgrade",
+			{"destination_group": self.group, "deploy_private_bench": 1, "status": "Pending"},
+		)
+		if version_upgrade:
+			frappe.get_doc("Version Upgrade", version_upgrade).cancel_for_failed_bench_deploy()
 
 
 def can_pull_update(file_paths: list[str]) -> bool:

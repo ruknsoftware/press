@@ -14,10 +14,11 @@ from frappe.tests.utils import FrappeTestCase
 from moto import mock_aws
 
 from press.agent import Agent
-from press.api.client import get_list
+from press.api.client import get_list, run_doc_method
 from press.exceptions import ArchiveBenchError
 from press.overrides import before_request
 from press.press.doctype.app.test_app import create_test_app
+from press.press.doctype.cluster.cluster import Cluster
 from press.press.doctype.cluster.test_cluster import create_test_cluster
 from press.press.doctype.database_server.test_database_server import (
 	create_test_database_server,
@@ -38,9 +39,11 @@ from press.press.doctype.server.server import (
 )
 from press.press.doctype.server_plan.test_server_plan import create_test_server_plan
 from press.press.doctype.site.test_site import create_test_bench, create_test_site
+from press.press.doctype.team.team import Team
 from press.press.doctype.team.test_team import create_test_press_admin_team, create_test_team
 from press.press.doctype.virtual_machine.test_virtual_machine import create_test_virtual_machine
 from press.press.doctype.virtual_machine.virtual_machine import VirtualMachine
+from press.utils.test import foreground_enqueue_doc
 
 if typing.TYPE_CHECKING:
 	from press.press.doctype.server_plan.server_plan import ServerPlan
@@ -155,6 +158,40 @@ class TestServer(FrappeTestCase):
 		server = create_test_server(plan=server_plan.name)
 		self.assertEqual(server.team, server.subscription.team)
 		self.assertEqual(server.plan, server.subscription.plan)
+
+	@patch.object(BaseServer, "run_press_job")
+	def test_disk_upgrade_on_the_current_plan_resizes_without_a_plan_change(self, run_press_job):
+		create_test_press_settings()
+		server_plan = create_test_server_plan()
+		server = create_test_server(plan=server_plan.name)
+
+		server.change_plan(server_plan.name, ignore_card_setup=True, upgrade_disk=True)
+
+		self.assertFalse(frappe.db.exists("Plan Change", {"document_name": server.name, "type": "Upgrade"}))
+		self.assertTrue(run_press_job.call_args.args[1]["upgrade_disk"])
+
+	def extend_volume_playbooks(self, extend_status: str, public: bool = False) -> list[str]:
+		server = create_test_server(provider="AWS EC2", public=public)
+		with (
+			patch("press.press.doctype.server.server.Ansible") as Ansible,
+			patch.object(BaseServer, "break_glass"),
+			patch.object(BaseServer, "get_server_from_device", return_value=server),
+		):
+			Ansible.return_value.run.return_value = Mock(status=extend_status)
+			server.extend_ec2_volume(device="/dev/nvme1n1")
+		return [call.kwargs["playbook"] for call in Ansible.call_args_list]
+
+	def test_volume_extend_restores_truncated_configs_after_the_disk_grows(self):
+		self.assertEqual(
+			self.extend_volume_playbooks("Success"),
+			["extend_ec2_volume.yml", "restore_truncated_configs.yml"],
+		)
+
+	def test_failed_volume_extend_does_not_restore_configs_on_a_still_full_disk(self):
+		self.assertEqual(self.extend_volume_playbooks("Failure"), ["extend_ec2_volume.yml"])
+
+	def test_volume_extend_skips_config_restore_on_a_public_server(self):
+		self.assertEqual(self.extend_volume_playbooks("Success", public=True), ["extend_ec2_volume.yml"])
 
 	@mock_aws
 	@patch.object(BaseServer, "enqueue_extend_ec2_volume", new=Mock())
@@ -667,17 +704,31 @@ class TestServer(FrappeTestCase):
 			server._install_wazuh_agent("wazuh.example.com", "4.12.0-1")
 		self.assertEqual(Ansible.call_args.kwargs["variables"]["wazuh_agent_version"], "4.12.0-1")
 
-	def test_set_additional_config_enqueues_the_sctp_block_on_the_server(self):
+	def test_set_additional_config_enqueues_the_kernel_modules_block_on_the_server(self):
 		server = create_test_server()
 		with patch("press.press.doctype.server.server.frappe.enqueue_doc") as enqueue_doc:
 			server.set_additional_config()
-		enqueue_doc.assert_any_call("Server", server.name, "_block_sctp")
+		enqueue_doc.assert_any_call("Server", server.name, "_block_kernel_modules")
 
-	def test_block_sctp_runs_the_block_sctp_playbook_on_the_server(self):
+	def test_block_kernel_modules_runs_the_block_kernel_modules_playbook_on_the_server(self):
 		server = create_test_server()
 		with patch("press.press.doctype.server.server.Ansible") as Ansible:
-			server._block_sctp()
-		self.assertEqual(Ansible.call_args.kwargs["playbook"], "block_sctp.yml")
+			server._block_kernel_modules()
+		self.assertEqual(Ansible.call_args.kwargs["playbook"], "block_kernel_modules.yml")
+		self.assertEqual(Ansible.call_args.kwargs["server"], server)
+		Ansible.return_value.run.assert_called_once()
+
+	def test_set_additional_config_enqueues_the_tls_block_on_the_server(self):
+		server = create_test_server()
+		with patch("press.press.doctype.server.server.frappe.enqueue_doc") as enqueue_doc:
+			server.set_additional_config()
+		enqueue_doc.assert_any_call("Server", server.name, "_block_tls")
+
+	def test_block_tls_runs_the_block_tls_playbook_on_the_server(self):
+		server = create_test_server()
+		with patch("press.press.doctype.server.server.Ansible") as Ansible:
+			server._block_tls()
+		self.assertEqual(Ansible.call_args.kwargs["playbook"], "block_tls.yml")
 		self.assertEqual(Ansible.call_args.kwargs["server"], server)
 		Ansible.return_value.run.assert_called_once()
 
@@ -1508,6 +1559,89 @@ class TestServerDecommissionNotice(FrappeTestCase):
 		self.assertIn(email_queue.name, printed)
 
 
+class TestAgentVolume(FrappeTestCase):
+	def tearDown(self):
+		frappe.db.rollback()
+
+	def test_setup_agent_volume_starts_press_job(self):
+		server = create_test_server()
+		with patch.object(Server, "run_press_job") as run_press_job:
+			server.setup_agent_volume()
+		run_press_job.assert_called_once_with("Setup Agent Volume")
+
+	def test_setup_agent_volume_refused_on_server_with_data_volume_even_if_unmounted(self):
+		server = create_test_server()
+		server.has_data_volume = 1  # Set directly; the test VM's fetch_from overwrites the helper argument
+		with (
+			patch.object(Server, "run_press_job") as run_press_job,
+			self.assertRaisesRegex(frappe.ValidationError, "This server has a data volume"),
+		):
+			server.setup_agent_volume()
+		run_press_job.assert_not_called()
+
+	def test_setup_agent_volume_runs_agent_volume_playbook(self):
+		server = create_test_server()
+		with patch("press.press.doctype.server.server.Ansible") as Ansible:
+			Ansible.return_value.run.return_value = Mock(status="Success")
+			server._setup_agent_volume()
+		self.assertEqual(Ansible.call_args.kwargs["playbook"], "agent_volume.yml")
+
+	def test_successful_unified_server_setup_marks_both_servers_set_up(self):
+		"""Setup Unified Server shows only while is_server_setup is off, so a server in use must not show it."""
+		server = create_test_server()
+		frappe.db.set_value("Database Server", server.database_server, "memory_allocator", "System")
+		with (
+			patch("press.press.doctype.server.server.Ansible") as Ansible,
+			patch.object(Server, "get_certificate"),
+			patch.object(Server, "get_log_server", return_value=(None, None)),
+			patch.object(Server, "get_nat_gateway_ip", return_value=None),
+			patch("press.press.doctype.database_server.database_server.DatabaseServer._get_config"),
+		):
+			Ansible.return_value.run.return_value = Mock(status="Success")
+			server._setup_unified_server()
+
+		self.assertEqual(Ansible.call_args.kwargs["playbook"], "unified_server.yml")
+		self.assertEqual(
+			frappe.db.get_value("Server", server.name, ["status", "is_server_setup"]), ("Active", 1)
+		)
+		self.assertEqual(frappe.db.get_value("Database Server", server.database_server, "is_server_setup"), 1)
+
+	def test_restore_agent_directory_runs_restore_playbook(self):
+		server = create_test_server()
+		with patch("press.press.doctype.server.server.Ansible") as Ansible:
+			Ansible.return_value.run.return_value = Mock(status="Success")
+			server._restore_agent_directory()
+		self.assertEqual(Ansible.call_args.kwargs["playbook"], "restore_agent_directory.yml")
+
+	def test_setup_agent_volume_raises_with_play_name_when_play_fails(self):
+		server = create_test_server()
+		with patch("press.press.doctype.server.server.Ansible") as Ansible:
+			Ansible.return_value.run.return_value = Mock(status="Failure")
+			Ansible.return_value.run.return_value.name = "play-1"  # Mock(name=) only sets the repr
+			with self.assertRaisesRegex(Exception, "agent_volume.yml failed .* See Ansible Play play-1"):
+				server._setup_agent_volume()
+
+	def test_reset_agent_volume_passes_size_from_dialog_to_playbook_in_mebibytes(self):
+		server = create_test_server()
+		with (
+			patch("press.press.doctype.server.server.frappe.enqueue_doc", new=foreground_enqueue_doc),
+			patch("press.press.doctype.server.server.Ansible") as Ansible,
+		):
+			Ansible.return_value.run.return_value = Mock(status="Success")
+			server.reset_agent_volume("2.5")
+		self.assertEqual(Ansible.call_args.kwargs["playbook"], "reset_agent_volume.yml")
+		self.assertEqual(Ansible.call_args.kwargs["variables"], {"agent_volume_size": 2560})
+
+	def test_reset_agent_volume_refuses_less_than_1_gb(self):
+		server = create_test_server()
+		with (
+			patch("press.press.doctype.server.server.frappe.enqueue_doc") as enqueue_doc,
+			self.assertRaisesRegex(frappe.ValidationError, "must be 1 GB or more"),
+		):
+			server.reset_agent_volume("0.5")
+		enqueue_doc.assert_not_called()
+
+
 class TestAddToPublicGroups(FrappeTestCase):
 	def tearDown(self):
 		frappe.db.rollback()
@@ -1656,3 +1790,44 @@ class TestAWSStaticIP(FrappeTestCase):
 		self.assertEqual(Ansible.call_args.kwargs["playbook"], "remove_nat_iptables.yml")
 		sync.assert_called_once()
 		self.assertIsNone(frappe.db.get_value("Server", self.server.name, "nat_server"))
+
+
+@patch.object(BaseServer, "after_insert", new=Mock())
+@patch.object(BaseServer, "run_press_job", new=Mock())
+@patch.object(Cluster, "check_machine_availability", new=Mock(return_value=True))
+@patch.object(Cluster, "check_quota", new=Mock(return_value=True))
+@patch.object(Team, "get_balance", new=Mock(return_value=1000))
+class TestServerPlanChangeSpendingLimit(FrappeTestCase):
+	def setUp(self):
+		super().setUp()
+		self.team = create_test_press_admin_team()
+		self.server = create_test_server(plan=create_test_server_plan().name, team=self.team.name)
+		self.costlier_plan = create_test_server_plan()
+		self.costlier_plan.db_set("price_usd", 250)
+
+	def tearDown(self):
+		frappe.set_user("Administrator")
+		frappe.db.rollback()
+
+	def change_to_costlier_plan(self, spending_limit: int):
+		"""The server is on a $200 plan, and the costlier plan is $250."""
+		self.team.db_set({"apply_limits": 1, "spending_limit": spending_limit})
+		frappe.set_user(self.team.user)
+		before_request()
+		frappe.local.request = frappe._dict(method="POST", headers={})
+		self.addCleanup(delattr, frappe.local, "request")
+		run_doc_method(
+			dt="Server",
+			dn=self.server.name,
+			method="change_plan",
+			args={"plan": self.costlier_plan.name, "upgrade_disk": False},
+		)
+
+	def test_plan_upgrade_counts_only_the_price_increase_against_the_spending_limit(self):
+		self.change_to_costlier_plan(spending_limit=300)
+
+		self.assertEqual(frappe.db.get_value("Server", self.server.name, "plan"), self.costlier_plan.name)
+
+	def test_plan_upgrade_is_blocked_when_the_price_increase_crosses_the_spending_limit(self):
+		with self.assertRaisesRegex(frappe.ValidationError, "over your team's spending limit"):
+			self.change_to_costlier_plan(spending_limit=240)

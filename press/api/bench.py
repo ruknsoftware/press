@@ -11,14 +11,18 @@ import requests
 from frappe.core.utils import find, find_all
 from frappe.model.naming import append_number_if_name_exists
 from frappe.utils import cint, flt, sbool
+from frappe.utils.caching import redis_cache
 
 from press.access.actions import ReleaseGroupActions
-from press.access.decorators import ensure_can_perform
+from press.access.decorators import check_action, ensure_can_perform
 from press.api.github import get_access_token, get_branches
-from press.api.site import protected
+from press.api.site import protected, validate_own_server
+from press.guards import role_guard
+from press.mcp.whitelist import mcp_whitelist
 from press.press.doctype.agent_job.agent_job import job_detail
 from press.press.doctype.app.app import get_app_from_policies
 from press.press.doctype.app_patch.app_patch import create_app_patch
+from press.press.doctype.app_source.app_source import validate_team_can_use_sources
 from press.press.doctype.bench_update.bench_update import get_bench_update
 from press.press.doctype.cluster.cluster import Cluster
 from press.press.doctype.deploy_candidate.deploy_candidate import RESTING_STATES, TRANSITORY_STATES
@@ -63,15 +67,11 @@ def new(bench):
 	if exists(bench["title"]):
 		frappe.throw("A bench group with this name already exists. Please choose a different name.")
 
-	if bench["server"] and not (
-		frappe.session.data.user_type == "System User"
-		or frappe.db.get_value("Server", bench["server"], "team") == team.name
-	):
-		# Keep this message generic — do not reveal anything about servers the
-		# requesting team doesn't own, to avoid server enumeration.
-		frappe.throw("You can only create benches on your servers")
+	if bench["server"]:
+		validate_own_server(bench["server"])
 
 	apps = [{"app": app["name"], "source": app["source"]} for app in bench["apps"]]
+	validate_team_can_use_sources(team.name, [app["source"] for app in apps])
 	group = new_release_group(
 		bench["title"],
 		bench["version"],
@@ -290,7 +290,18 @@ def options():
 			f"Only enabled, public app sources appear here. To use a private app, add it to the bench from the Apps tab instead. {docs.doc_link(docs.CUSTOM_APP)}."
 		)
 
-	return {"versions": versions, "clusters": clusters}
+	return {"versions": versions, "clusters": clusters, "creation_servers": creation_server_options()}
+
+
+def creation_server_options() -> list[dict]:
+	"""Dedicated servers to pick from, for a member who can create benches only there."""
+	if not role_guard.creation.only_on_servers():
+		return []
+	return frappe.get_all(
+		"Server",
+		{"name": ("in", role_guard.creation.creation_servers()), "status": "Active"},
+		["name", "title", "cluster"],
+	)
 
 
 @frappe.whitelist()
@@ -352,7 +363,7 @@ def update_config(name, config):
 	rg: ReleaseGroup = frappe.get_doc("Release Group", name)
 	rg.update_config_in_release_group(sanitized_common_site_config, sanitized_bench_config)
 	rg.update_benches_config()
-	return list(filter(lambda x: not x.internal, rg.common_site_config_table))
+	return bench_config(name)
 
 
 def format_config_value(group: str, c: frappe._dict):
@@ -363,7 +374,7 @@ def format_config_value(group: str, c: frappe._dict):
 	elif c.type == "JSON":
 		c.value = parse_json_config_value(c.key, c.value)
 	elif c.type == "Password" and c.value == "*******":
-		c.value = frappe.get_value("Site Config", {"key": c.key, "parent": group}, "value")
+		c.value = frappe.get_value("Common Site Config", {"key": c.key, "parent": group}, "value")
 
 
 @frappe.whitelist()
@@ -572,6 +583,7 @@ def add_apps(name, apps):
 	release_group: "ReleaseGroup" = frappe.get_doc("Release Group", name)
 	for app in apps:
 		app_name, source = app.values()
+		validate_team_can_use_sources(release_group.team, [source])
 		release_group.update_source(frappe._dict(name=source, app=app_name))
 
 
@@ -684,14 +696,30 @@ def get_installed_apps_in_version(name):
 	return apps
 
 
+@mcp_whitelist()
 @frappe.whitelist()
 @protected("Bench")
-def get_processes(name):
+def get_processes(name: str):
+	"""Bench: the status of each process in the bench container, from supervisorctl.
+
+	Shows whether the web server, the workers, the scheduler and Redis are running,
+	and for how long. Gives an empty list when the bench is not Active or Broken.
+
+	Args:
+		name: The bench's name, from list_documents on "Bench".
+	"""
 	bench: "Bench" = frappe.get_doc("Bench", name)
 	if bench.status != "Active" and bench.status != "Broken":
 		return []
-
+	# Each call runs a command in the container, so the assistant's repeated asks reuse one answer
+	if frappe.flags.in_team_context:
+		return cached_processes(name)
 	return bench.supervisorctl_status()
+
+
+@redis_cache(ttl=30)
+def cached_processes(name: str):
+	return frappe.get_doc("Bench", name).supervisorctl_status()
 
 
 @frappe.whitelist()
@@ -752,7 +780,7 @@ def candidate(name: str) -> dict | None:
 		"status": build.status,
 		"creation": build.creation,
 		"deployed": False,
-		"build_steps": build.build_steps,
+		"build_steps": build.get_redacted_build_steps(),
 		"build_start": build.build_start,
 		"build_end": build.build_end,
 		"build_duration": build.build_duration,
@@ -1091,11 +1119,12 @@ def update_all_sites(name):
 
 @frappe.whitelist()
 @protected("Release Group")
-def logs(name, bench):
+def logs(name: str, bench: str):
 	from press.agent import AgentRequestSkippedException
 
 	if frappe.db.get_value("Bench", bench, "group") != name:
 		return []
+	check_action("Release Group", name, ReleaseGroupActions.DevTools)
 
 	try:
 		return frappe.get_doc("Bench", bench).server_logs
@@ -1105,9 +1134,10 @@ def logs(name, bench):
 
 @frappe.whitelist()
 @protected("Release Group")
-def log(name, bench, log):
+def log(name: str, bench: str, log: str):
 	if frappe.db.get_value("Bench", bench, "group") != name:
 		frappe.throw(f"Release Group name {name} does not match Bench Release Group")
+	check_action("Release Group", name, ReleaseGroupActions.DevTools)
 	return frappe.get_doc("Bench", bench).get_server_log(log)
 
 
@@ -1165,9 +1195,15 @@ def fail_build(dn: str):
 		)
 
 
+def validate_build_of_group(build: str, group: str):
+	if frappe.db.get_value("Deploy Candidate Build", build, "group") != group:
+		frappe.throw("This build is not from this bench group", frappe.PermissionError)
+
+
 @frappe.whitelist()
 @protected("Release Group")
 def fail_and_redeploy(name: str, dc_name: str):
+	validate_build_of_group(dc_name, name)
 	res = fail_and_redeploy_build(dc_name)
 
 	# If failed error is True
@@ -1182,6 +1218,7 @@ def fail_and_redeploy(name: str, dc_name: str):
 @protected("Release Group")
 def show_app_versions(name: str, dc_name: str) -> list[dict[str, Any]]:
 	"""Get app versions from the deploy candidate"""
+	validate_build_of_group(dc_name, name)
 	candidate = frappe.db.get_value("Deploy Candidate Build", dc_name, "deploy_candidate")
 	deploy_candidate: "DeployCandidate" = frappe.get_cached_doc("Deploy Candidate", candidate)
 	app_sources = frappe.db.get_all(
@@ -1216,6 +1253,7 @@ def show_app_versions(name: str, dc_name: str) -> list[dict[str, Any]]:
 @frappe.whitelist()
 @protected("Release Group")
 def redeploy(name: str, dc_name: str, no_cache: bool = False) -> str:
+	validate_build_of_group(dc_name, name)
 	response = redeploy_candidate(dc_name, no_cache=bool(sbool(no_cache)))
 
 	if response["error"]:

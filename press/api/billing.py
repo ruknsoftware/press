@@ -10,7 +10,8 @@ from frappe.core.utils import find
 from frappe.utils import flt, fmt_money, get_request_site_address
 
 from press.api.regional_payments.mpesa.utils import (
-	confirmed_by_mpesa,
+	PAID,
+	UNPAID,
 	create_invoice_partner_site,
 	create_payment_partner_transaction,
 	fetch_param_value,
@@ -18,11 +19,14 @@ from press.api.regional_payments.mpesa.utils import (
 	get_details_from_request_log,
 	get_mpesa_connector,
 	get_mpesa_setup_for_team,
+	get_payment_amounts,
 	get_payment_gateway,
 	sanitize_mobile_number,
+	stk_push_payment_state,
 	update_tax_id_or_phone_no,
 )
 from press.guards import role_guard
+from press.press.doctype.invoice_item.invoice_item import get_item_description
 from press.press.doctype.team.team import (
 	_enqueue_finalize_unpaid_invoices_for_team,
 	has_unsettled_invoices,
@@ -290,7 +294,7 @@ def fetch_invoice_items(invoice):
 			"Only team owners and members are permitted to download Invoice. Please contact your team admin."
 		)
 
-	return frappe.get_all(
+	items = frappe.get_all(
 		"Invoice Item",
 		{"parent": invoice, "parenttype": "Invoice"},
 		[
@@ -305,6 +309,13 @@ def fetch_invoice_items(invoice):
 			"site",
 		],
 	)
+
+	# A draft invoice has no stored descriptions. They are written at finalize.
+	for item in items:
+		if not item.description:
+			item.description = get_item_description(item)
+
+	return items
 
 
 @frappe.whitelist()
@@ -449,6 +460,7 @@ def get_unpaid_invoices():
 			"team": team,
 			"status": "Unpaid",
 			"type": "Subscription",
+			"docstatus": ("!=", 2),
 		},
 		["name", "status", "period_end", "currency", "amount_due", "total", "stripe_invoice_url"],
 		order_by="creation asc",
@@ -969,6 +981,9 @@ def handle_razorpay_payment_success(response):
 		{"order_id": response.get("razorpay_order_id")},
 		for_update=True,
 	)
+	if payment_record.status == "Captured":
+		return
+
 	payment_record.update(
 		{
 			"payment_id": response.get("razorpay_payment_id"),
@@ -987,6 +1002,8 @@ def handle_razorpay_payment_failed(response):
 		{"order_id": response["error"]["metadata"].get("order_id")},
 		for_update=True,
 	)
+	if payment_record.status == "Captured":
+		return
 
 	payment_record.payment_id = response["error"]["metadata"].get("payment_id")
 	payment_record.status = "Failed"
@@ -1112,27 +1129,9 @@ def handle_transaction_result(transaction_response, integration_request):
 
 	result_code = transaction_response.get("ResultCode")
 	status = None
-	current_user = frappe.session.user
 
-	if result_code == 0 and not confirmed_by_mpesa(integration_request):
-		status = "Failed"
-		create_mpesa_request_log(
-			transaction_response, "Host", "Mpesa Express", integration_request, None, status
-		)
-		frappe.log_error(f"Mpesa: Callback claimed success but Mpesa did not confirm {integration_request}")
-
-	elif result_code == 0:
-		try:
-			frappe.set_user("Administrator")  # To create BT and Invoice
-			status = "Completed"
-			create_mpesa_request_log(
-				transaction_response, "Host", "Mpesa Express", integration_request, None, status
-			)
-
-			create_mpesa_payment_record(transaction_response)
-		except Exception as e:
-			frappe.set_user(current_user)  # reset to current user
-			frappe.log_error(f"Mpesa: Transaction failed with error {e}")
+	if result_code == 0:
+		status = handle_success_callback(transaction_response, integration_request)
 
 	elif result_code == 1037:  # User unreachable (Phone off or timeout)
 		status = "Failed"
@@ -1157,18 +1156,52 @@ def handle_transaction_result(transaction_response, integration_request):
 	return status
 
 
+def handle_success_callback(transaction_response, integration_request):
+	"""The callback is unauthenticated, so credit only what Mpesa itself confirms."""
+	state, query_response = stk_push_payment_state(integration_request)
+	if state == PAID:
+		return credit_confirmed_payment(transaction_response, integration_request)
+
+	# Mpesa may still be processing; confirm_authorized_callbacks asks again later
+	status = "Failed" if state == UNPAID else "Authorized"
+	create_mpesa_request_log(
+		transaction_response,
+		"Host",
+		"Mpesa Express",
+		integration_request,
+		None,
+		status,
+		output=query_response,
+	)
+	if state == UNPAID:
+		frappe.log_error(f"Mpesa: Callback claimed success but Mpesa did not confirm {integration_request}")
+	return status
+
+
+def credit_confirmed_payment(transaction_response, integration_request):
+	current_user = frappe.session.user
+	try:
+		frappe.set_user("Administrator")  # To create BT and Invoice
+		create_mpesa_request_log(
+			transaction_response, "Host", "Mpesa Express", integration_request, None, "Completed"
+		)
+		create_mpesa_payment_record(transaction_response)
+	except Exception as e:
+		frappe.set_user(current_user)  # reset to current user
+		frappe.log_error(f"Mpesa: Transaction failed with error {e}")
+	return "Completed"
+
+
 @frappe.whitelist()
 @role_guard.api("billing")
 def request_for_payment(**kwargs):
 	"""request for payments"""
 	team = get_current_team()
 
-	kwargs.setdefault("team", team)
-	args = frappe._dict(kwargs)
+	args = frappe._dict(kwargs, team=team)
+	args.update(get_payment_amounts(args.request_amount, args.partner))
 	update_tax_id_or_phone_no(team, args.tax_id, args.phone_number)
 
-	amount = args.request_amount
-	args.request_amount = frappe.utils.rounded(amount, 2)
 	response = frappe._dict(generate_stk_push(**args))
 	handle_api_mpesa_response("CheckoutRequestID", args, response)
 

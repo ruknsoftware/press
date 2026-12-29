@@ -109,6 +109,7 @@
 		:all_servers="role.doc?.all_servers"
 		:all_sites="role.doc?.all_sites"
 		:all_release_groups="role.doc?.all_release_groups"
+		:all_repositories="role.doc?.all_repositories"
 		:allow_bench_creation="role.doc?.allow_bench_creation"
 		:allow_apps="role.doc?.allow_apps"
 		:allow_billing="role.doc?.allow_billing"
@@ -116,11 +117,13 @@
 		:allow_server_creation="role.doc?.allow_server_creation"
 		:allow_site_creation="role.doc?.allow_site_creation"
 		:allow_webhook_configuration="role.doc?.allow_webhook_configuration"
+		:allow_troubleshoot="role.doc?.allow_troubleshoot"
+		:allow_creation_on_servers="role.doc?.allow_creation_on_servers"
 		:allow_dashboard="role.doc?.allow_dashboard"
 		:allow_customer="role.doc?.allow_customer"
 		:allow_leads="role.doc?.allow_leads"
 		:allow_contribution="role.doc?.allow_contribution"
-		:disabled="user != team.doc?.user"
+		:disabled="!session.isTeamAdmin"
 		@update="
 			(key: string, value: boolean) => {
 				role.setValueDebounced.submit({
@@ -135,8 +138,7 @@
 import { Button, createDocumentResource, TabButtons } from 'frappe-ui'
 import { ref } from 'vue'
 import { toast } from 'vue-sonner'
-import { getSessionUser, session } from '../../data/session'
-import { getTeam } from '../../data/team'
+import { session } from '../../data/session'
 import { confirmDialog } from '../../utils/components'
 import { getToastErrorMessage } from '../../utils/toast'
 import RoleMembers from './RoleMembers.vue'
@@ -147,8 +149,6 @@ const props = defineProps<{
 	id: string
 }>()
 
-const team = getTeam()
-const user = getSessionUser()
 const tab = ref<'members' | 'resources' | 'permissions'>('members')
 
 const role = createDocumentResource({

@@ -42,6 +42,17 @@ if TYPE_CHECKING:
 APPS_LIST_REGEX = re.compile(r"\[.*\]")
 # The agent's default job timeout, which restores got before they sent their own
 MINIMUM_RESTORE_TIMEOUT = 4 * 3600
+# The agent's MAX_TIMEOUT. The agent ignores a longer timeout and uses its 4 hour default.
+# fail_old_jobs fails a job after STUCK_JOB_DAYS (2 days), so the limit stays under it.
+MAXIMUM_AGENT_JOB_TIMEOUT = 47 * 3600
+# A log is a file name only: it goes into an agent path
+LOG_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]*")
+
+
+def check_log_name(log: str) -> str:
+	if not LOG_NAME.fullmatch(log or "") or ".." in log:
+		frappe.throw("This is not a log file name. Pick a log from the list.", frappe.ValidationError)
+	return log
 
 
 class Agent:
@@ -268,6 +279,18 @@ class Agent:
 			site=site.name,
 		)
 
+	def fetch_prunable_logs(self, site):
+		return self.get(f"benches/{site.bench}/sites/{site.name}/logs/prunable")["data"]
+
+	def prune_logs(self, site, doctypes: list[str], older_than_days: int):
+		return self.create_agent_job(
+			"Prune Logs",
+			f"benches/{site.bench}/sites/{site.name}/logs/prune",
+			data={"doctypes": doctypes, "older_than_days": older_than_days},
+			bench=site.bench,
+			site=site.name,
+		)
+
 	def rename_upstream_site(self, server: str, site, new_name: str, domains: list[str]):
 		_server = frappe.get_doc("Server", server)
 		ip = _server.ip if _server.is_self_hosted else _server.private_ip
@@ -380,13 +403,18 @@ class Agent:
 			data=data,
 		)
 
-	def clear_site_cache(self, site):
+	def clear_site_cache(self, site, clear_sessions: bool = False):
+		"""`clear_sessions` logs everyone out, once their sessions are gone from the site's database."""
 		return self.create_agent_job(
 			"Clear Cache",
 			f"benches/{site.bench}/sites/{site.name}/cache",
+			# An older agent ignores this. It then clears only the cache, which has the sessions from version 15.
+			data={"clear_sessions": True} if clear_sessions else None,
 			method="DELETE",
 			bench=site.bench,
 			site=site.name,
+			# A job that is already running could clear the cache before the sessions are deleted
+			deduplicate=not clear_sessions,
 		)
 
 	def activate_site(self, site, reference_doctype=None, reference_name=None):
@@ -489,9 +517,29 @@ class Agent:
 			site=site.name,
 		)
 
+	def rotate_encryption_key(self, site):
+		return self.create_agent_job(
+			"Rotate Encryption Key",
+			f"benches/{site.bench}/sites/{site.name}/encryption-key/rotate",
+			bench=site.bench,
+			site=site.name,
+		)
+
+	def _get_site_config(self, site) -> dict:
+		from press.press.doctype.site_encryption_key_rotation.site_encryption_key_rotation import (
+			has_running_rotation,
+		)
+
+		config = json.loads(site.config) if site.config else {}
+		if has_running_rotation(site.name):
+			# These would undo the rotation: its result isn't in press yet
+			for key in ("encryption_key", "backup_encryption_key", "maintenance_mode"):
+				config.pop(key, None)
+		return config
+
 	def update_site_config(self, site):
 		data = {
-			"config": json.loads(site.config) if site.config else {},
+			"config": self._get_site_config(site),
 			"remove": json.loads(site._keys_removed_in_last_update)
 			if site._keys_removed_in_last_update
 			else {},
@@ -646,15 +694,10 @@ class Agent:
 		)
 
 	def new_host(self, domain):
-		certificate = frappe.get_doc("TLS Certificate", domain.tls_certificate)
 		data = {
 			"name": domain.domain,
 			"target": domain.site,
-			"certificate": {
-				"privkey.pem": certificate.get_private_key(),
-				"fullchain.pem": certificate.full_chain,
-				"chain.pem": certificate.intermediate_chain,
-			},
+			"tls_certificate": domain.tls_certificate,
 		}
 		return self.create_agent_job(
 			"Add Host to Proxy", "proxy/hosts", data, host=domain.domain, site=domain.site
@@ -791,21 +834,22 @@ class Agent:
 
 	def add_ssh_user(self, bench):
 		private_ip = frappe.db.get_value("Server", bench.server, "private_ip")
-		candidate = frappe.get_doc("Deploy Candidate", bench.candidate)
 		data = {
 			"name": bench.name,
 			"principal": bench.group,
 			"ssh": {"ip": private_ip, "port": 22000 + bench.port_offset},
-			"certificate": candidate.get_certificate(),
+			"deploy_candidate": bench.candidate,
 		}
 		return self.create_agent_job(
 			"Add User to Proxy", "ssh/users", data, bench=bench.name, upstream=bench.server
 		)
 
-	def remove_ssh_user(self, bench):
+	def remove_ssh_user(self, bench, add_again: bool = False):
 		return self.create_agent_job(
 			"Remove User from Proxy",
 			f"ssh/users/{bench.name}",
+			# Not used by agent. Read in `process_remove_ssh_user_job_update`
+			data={"add_again": add_again},
 			method="DELETE",
 			bench=bench.name,
 			upstream=bench.server,
@@ -953,13 +997,13 @@ class Agent:
 	def get(self, path, raises=True):
 		return self.request("GET", path, raises=raises)
 
-	def post(self, path, data=None, raises=True):
-		return self.request("POST", path, data, raises=raises)
+	def post(self, path, data=None, raises=True, timeout=None):
+		return self.request("POST", path, data, raises=raises, timeout=timeout)
 
 	def delete(self, path, data=None, raises=True):
 		return self.request("DELETE", path, data, raises=raises)
 
-	def _make_req(self, method, path, data, files, agent_job_id):
+	def _make_req(self, method, path, data, files, agent_job_id, timeout=None):
 		url = self.get_request_url(path)
 		password = get_decrypted_password(self.server_type, self.server, "agent_password")
 		headers = {"Authorization": f"bearer {password}", "X-Agent-Job-Id": agent_job_id}
@@ -982,14 +1026,16 @@ class Agent:
 			}
 			file_objects["json"] = json.dumps(data).encode()
 			return requests.request(method, url, headers=headers, files=file_objects, verify=verify)
-		return requests.request(method, url, headers=headers, json=data, verify=verify, timeout=(10, 30))
+		return requests.request(
+			method, url, headers=headers, json=data, verify=verify, timeout=timeout or (10, 30)
+		)
 
-	def request(self, method, path, data=None, files=None, agent_job=None, raises=True):
+	def request(self, method, path, data=None, files=None, agent_job=None, raises=True, timeout=None):
 		self.raise_if_past_requests_have_failed()
 		response = json_response = None
 		try:
 			agent_job_id = agent_job.name if agent_job else None
-			response = self._make_req(method, path, data, files, agent_job_id)
+			response = self._make_req(method, path, data, files, agent_job_id, timeout)
 			json_response = response.json()
 			if raises and response.status_code >= 400:
 				output = "\n\n".join([json_response.get("output", ""), json_response.get("traceback", "")])
@@ -1034,6 +1080,9 @@ class Agent:
 			raise AgentRequestSkippedException(f"Previous {failures} requests have failed. Try again later.")
 
 	def log_request_failure(self, exc):
+		if frappe.flags.get("troubleshoot_conversation"):
+			# A slow Troubleshoot read would pause every request to this server, jobs included
+			return
 		filters = {
 			"server": self.server,
 		}
@@ -1161,6 +1210,9 @@ Response: {reason or getattr(result, "text", "Unknown")}
 			if existing_job:
 				return existing_job
 
+		if isinstance(data, dict) and data.get("agent_job_timeout"):
+			data["agent_job_timeout"] = min(int(data["agent_job_timeout"]), MAXIMUM_AGENT_JOB_TIMEOUT)
+
 		job: "AgentJob" = frappe.get_doc(
 			{
 				"doctype": "Agent Job",
@@ -1269,15 +1321,6 @@ Response: {reason or getattr(result, "text", "Unknown")}
 	def get_sites_info(self, bench, since):
 		return self.post(f"benches/{bench.name}/info", data={"since": since})
 
-	def get_site_analytics(self, site):
-		result = self.get(f"benches/{site.bench}/sites/{site.name}/analytics")
-		if result:
-			return result["data"]
-		return None
-
-	def get_sites_analytics(self, bench):
-		return self.get(f"benches/{bench.name}/analytics")
-
 	def describe_database_table(self, site, doctype, columns):
 		data = {"doctype": doctype, "columns": list(columns)}
 		return self.post(
@@ -1314,6 +1357,10 @@ Response: {reason or getattr(result, "text", "Unknown")}
 
 	def ping(self):
 		return self.raw_request("GET", "ping", raises=True, timeout=(2, 5))["message"]
+
+	def get_build_capacity(self, thresholds: dict) -> dict:
+		# raw_request: a slow check must not count as a failure that blocks this server's agent jobs
+		return self.raw_request("POST", "builder/capacity", thresholds, raises=True, timeout=(2, 2))
 
 	def fetch_monitor_data(self, bench):
 		return self.post(f"benches/{bench}/monitor")["data"]
@@ -1471,11 +1518,24 @@ Response: {reason or getattr(result, "text", "Unknown")}
 			reference_name=site.name,
 		)
 
-	def run_sql_query_in_database(self, site, query, commit):
+	def run_sql_query_in_database(
+		self, site, query, commit, max_rows: int | None = None, max_statement_time: float | None = None
+	):
+		data = {"query": query, "commit": commit, "as_dict": False}
+		if max_rows:
+			data["max_rows"] = max_rows
+		timeout = None
+		if max_statement_time:
+			data["max_statement_time"] = max_statement_time
+			# Wait past the Agent's own stop, so a slow query fails there and not as a timeout here
+			timeout = (10, max_statement_time + 30)
 		return self.post(
-			f"benches/{site.bench}/sites/{site.name}/database/query/execute",
-			data={"query": query, "commit": commit, "as_dict": False},
+			f"benches/{site.bench}/sites/{site.name}/database/query/execute", data=data, timeout=timeout
 		)
+
+	def read_bench_code(self, bench: str, tool: str, args: list[str]) -> dict:
+		# Not raised: a refused command comes back as {"error": ...}, which the caller shows
+		return self.post(f"benches/{bench}/code/read", data={"tool": tool, "args": args}, raises=False)
 
 	def get_summarized_performance_report_of_database(self, site):
 		return self.post(
@@ -2058,19 +2118,20 @@ Response: {reason or getattr(result, "text", "Unknown")}
 		)
 
 	def _get_offsite_backup_config(self, cluster: str, backups_path: str) -> dict | None:
+		from press.press.doctype.backup_bucket.backup_bucket import get_bucket_credentials
 		from press.press.doctype.site_backup.site_backup import get_backup_bucket
 
 		# The callers handle a cluster that has no offsite storage set up yet
 		if not frappe.db.get_value("Cluster", cluster, "backup_bucket"):
 			return None
 
-		settings = frappe.get_single("Press Settings")
 		backup_bucket_config = get_backup_bucket(cluster, region=True)
 		bucket_name = backup_bucket_config.get("name")
+		access_key, secret_key = get_bucket_credentials(bucket_name)
 
 		auth = {
-			"ACCESS_KEY": settings.offsite_backups_access_key_id,
-			"SECRET_KEY": settings.get_password("offsite_backups_secret_access_key"),
+			"ACCESS_KEY": access_key,
+			"SECRET_KEY": secret_key,
 			"REGION": backup_bucket_config.get("region"),
 			"PROVIDER": backup_bucket_config.get("provider"),
 			"ENDPOINT_URL": backup_bucket_config.get("endpoint_url"),
@@ -2089,3 +2150,12 @@ class AgentCallbackException(Exception):
 
 class AgentRequestSkippedException(Exception):
 	pass
+
+
+def log_window(path: str, lines: int | None, search: str | None) -> str:
+	"""A log's agent path asking for only its last lines, or its lines that hold `search`.
+
+	An agent without these arguments ignores them and sends the whole log.
+	"""
+	query = urlencode({key: value for key, value in {"lines": lines, "search": search}.items() if value})
+	return f"{path}?{query}" if query else path

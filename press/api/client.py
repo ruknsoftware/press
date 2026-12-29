@@ -134,6 +134,8 @@ def get_list(
 ):
 	if filters is None:
 		filters = {}
+	start = as_non_negative_int(start, "start")
+	limit = as_non_negative_int(limit, "limit")
 
 	context_data = {
 		"doctype": doctype,
@@ -290,16 +292,7 @@ def insert(doc=None):
 
 	doc = frappe._dict(doc)
 	if frappe.is_table(doc.doctype):
-		if not (doc.parenttype and doc.parent and doc.parentfield):
-			frappe.throw(frappe._("Parenttype, Parent and Parentfield are required to insert a child record"))
-
-		# inserting a child record
-		parent = frappe.get_doc(doc.parenttype, doc.parent)
-		check_document_write_access(parent.doctype, parent.name)
-
-		parent.append(doc.parentfield, doc)
-		parent.save()
-		return get(parent.doctype, parent.name)
+		return insert_child(doc)
 
 	_doc = frappe.get_doc(filter_insertable_fields(doc.doctype, doc))
 
@@ -315,8 +308,26 @@ def insert(doc=None):
 		# don't allow a dashboard user to create an already-submitted document
 		_doc.docstatus = 0
 
+	if not frappe.local.system_user() and hasattr(_doc, "validate_dashboard_insert"):
+		_doc.validate_dashboard_insert()
+
 	_doc.insert()
 	return get(_doc.doctype, _doc.name)
+
+
+def insert_child(doc):
+	if not frappe.local.system_user():
+		raise_not_permitted()
+
+	if not (doc.parenttype and doc.parent and doc.parentfield):
+		frappe.throw(frappe._("Parenttype, Parent and Parentfield are required to insert a child record"))
+
+	parent = frappe.get_doc(doc.parenttype, doc.parent)
+	check_document_write_access(parent.doctype, parent.name)
+
+	parent.append(doc.parentfield, doc)
+	parent.save()
+	return get(parent.doctype, parent.name)
 
 
 @frappe.whitelist(methods=["POST", "PUT"])
@@ -366,16 +377,13 @@ def run_doc_method(dt: str, dn: str, method: str, args: dict | None = None):
 	add_data_to_monitor(press_api_client_method="run_doc_method", press_api_client_payload=context_data)
 	sentry.set_context("press_client", {"method": "run_doc_method", "data": context_data})
 
-	check_permissions(dt)
-	if not has_support_access(dt, dn):
-		check_document_write_access(dt, dn)
-	check_dashboard_actions(dt, dn, method)
+	check_doc_method_access(dt, dn, method)
 
 	_run_doc_method(
 		dt=dt,
 		dn=dn,
 		method=method,
-		args=fix_args(method, args),
+		args=fix_args(dt, dn, method, args),
 	)
 
 	frappe.response.docs = [get(dt, dn)]
@@ -400,6 +408,20 @@ def search_link(
 	add_data_to_monitor(press_api_client_method="search_link", press_api_client_payload=context_data)
 	sentry.set_context("press_client", {"method": "search_link", "data": context_data})
 
+	q = link_query(doctype, query, filters, order_by, page_length)
+	if frappe.get_meta(doctype).has_field("team"):
+		q = q.where(frappe.qb.DocType(doctype).team == frappe.local.team().name)
+	return q.run(as_dict=1)
+
+
+def link_query(
+	doctype: str,
+	query: str | None = None,
+	filters: dict | None = None,
+	order_by: str | None = None,
+	page_length: int | None = None,
+):
+	"""The query of `search_link` without the team filter. The caller must limit it to the documents it may show."""
 	check_permissions(doctype)
 	if doctype == "Team" and not frappe.local.system_user():
 		raise_not_permitted()
@@ -425,14 +447,12 @@ def search_link(
 		q = q.where(DocType.enabled == 1)
 	if meta.has_field("disabled"):
 		q = q.where(DocType.disabled != 1)
-	if meta.has_field("team") and (not frappe.local.system_user() or 1):
-		q = q.where(DocType.team == frappe.local.team().name)
 	if query:
 		condition = DocType.name.like(f"%{query}%")
 		if meta.title_field:
 			condition = condition | DocType[meta.title_field].like(f"%{query}%")
 		q = q.where(condition)
-	return q.run(as_dict=1)
+	return q
 
 
 def check_document_access(doctype: str, name: str, doc=None):
@@ -453,6 +473,14 @@ def check_document_write_access(doctype: str, name: str):
 		raise_not_permitted()
 
 
+def check_doc_method_access(doctype: str, name: str, method: str):
+	"""The checks the dashboard runs before it calls a document's method."""
+	check_permissions(doctype)
+	if not has_support_access(doctype, name):
+		check_document_write_access(doctype, name)
+	check_dashboard_actions(doctype, name, method)
+
+
 def check_dashboard_actions(doctype, name, method):
 	doc = frappe.get_doc(doctype, name)
 	method_obj = getattr(doc, method)
@@ -471,6 +499,15 @@ def apply_custom_filters(doctype, query, **list_args):
 		return controller.get_list_query(query)
 
 	return query
+
+
+def as_non_negative_int(value, name: str) -> int:
+	"""Paging values go into the SQL text as is, so accept only whole numbers."""
+	digits = isinstance(value, str) and value.isascii() and value.isdigit()
+	whole = isinstance(value, int) and not isinstance(value, bool) and value >= 0
+	if not (digits or whole):
+		frappe.throw(f"{name} must be a non-negative integer", frappe.ValidationError)
+	return int(value)
 
 
 def validate_filters(doctype, filters):
@@ -664,11 +701,12 @@ def dashboard_whitelist(allow_guest=False, xss_safe=False, methods=None):
 	return wrapper
 
 
-def fix_args(method, args):
-	# This is a fixer function. Certain callers of `run_doc_method`
-	# pass duplicates of the passed kwargs in the `args` arg.
-	#
-	# This causes "got multiple values for argument 'method'"
+def fix_args(dt, dn, method, args):
+	# frappe-ui's `submit()` with no params re-sends the last request, so `args`
+	# arrives as `{dt, dn, method, args}`, once more for each repeat call.
+	while isinstance(args, dict) and args.get("dt") == dt and args.get("dn") == dn:
+		args = args.get("args")
+
 	if not isinstance(args, dict):
 		return args
 

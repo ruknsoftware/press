@@ -34,6 +34,7 @@ from press.security import fail2ban
 from press.utils import get_press_base_url, log_error
 from press.utils.database import find_db_disk_info, parse_du_output_of_mysql_directory
 from press.utils.jobs import has_job_timeout_exceeded
+from press.utils.resource_deletion import skip_if_resource_deletion_blocked
 
 if TYPE_CHECKING:
 	from press.press.doctype.agent_job.agent_job import AgentJob
@@ -521,7 +522,7 @@ class DatabaseServer(BaseServer):
 
 	def _update_memory_limits(self):
 		self.memory_swap_max = self.memory_swap_max or 0.1
-		if not self.memory_high or not self.memory_max:
+		if not self.memory_max or not (self.memory_high or self.is_unified_server):
 			return
 		ansible = Ansible(
 			playbook="database_memory_limits.yml",
@@ -530,7 +531,7 @@ class DatabaseServer(BaseServer):
 			port=self.ssh_port or 22,
 			variables={
 				"server": self.name,
-				"memory_high": self.memory_high,
+				"memory_high": self.mariadb_memory_high,
 				"memory_max": self.memory_max,
 				"memory_swap_max": self.memory_swap_max,
 			},
@@ -538,6 +539,11 @@ class DatabaseServer(BaseServer):
 		play = ansible.run()
 		if play.status == "Failure":
 			log_error("Database Server Update Memory Limits Error", server=self.name)
+
+	@property
+	def mariadb_memory_high(self) -> float | None:
+		# Unified servers share RAM with the benches, so do not throttle MariaDB
+		return None if self.is_unified_server else self.memory_high
 
 	def update_mariadb_system_variables(self):
 		variables_to_update = self.get_variables_to_update()
@@ -1413,6 +1419,7 @@ class DatabaseServer(BaseServer):
 		except Exception:
 			self.stop_billing_unless_logging()
 			raise
+		self.create_log("Audit Log", "Database audit logging enabled")
 
 	def update_database_audit_log(self, capture_reads: bool, retention_days: int):
 		"""Retention is only read by the cleanup job, so only a mode change reaches MariaDB."""
@@ -1532,6 +1539,7 @@ class DatabaseServer(BaseServer):
 		except Exception:
 			self.settle_audit_log_status()
 			raise
+		self.create_log("Audit Log", "Database audit logging disabled")
 
 	def stop_billing_unless_logging(self):
 		"""Enable failed, so drop the subscription it created unless logs are stored."""
@@ -2089,7 +2097,7 @@ class DatabaseServer(BaseServer):
 		if not self.ram:
 			return
 
-		self.memory_high = round(max(self.ram_for_mariadb / 1024 - 1, 1), 3)
+		self.memory_high = 0 if self.is_unified_server else round(max(self.ram_for_mariadb / 1024 - 1, 1), 3)
 		self.memory_max = round(max(self.ram_for_mariadb / 1024, 2), 3)
 
 		max_recommended_connections = max(50, self.recommended_max_db_connections)
@@ -2427,6 +2435,11 @@ Latest binlog : {latest_binlog.get("name", "")} - {last_binlog_size_mb} MB {last
 				stderr=subprocess.STDOUT,
 				timeout=120,
 			)
+		except subprocess.CalledProcessError as e:
+			if e.returncode == 3:  # Nothing to purge. See force_purge_binlogs.sh
+				frappe.throw(e.output.decode().strip().splitlines()[-1])
+			log_error("Failed to purge binlogs on server", output=e.output)
+			is_failed = True
 		except Exception as e:
 			log_error("Failed to purge binlogs on server", output=getattr(e, "output", None))
 			is_failed = True
@@ -2787,6 +2800,7 @@ Latest binlog : {latest_binlog.get("name", "")} - {last_binlog_size_mb} MB {last
 
 		self.purge_binlogs(to_binlog=to_binlog)
 
+	@skip_if_resource_deletion_blocked
 	def remove_uploaded_binlogs_from_s3(self):
 		# Remove only those binlogs in S3
 		binlogs = frappe.get_all(
@@ -3113,6 +3127,7 @@ def upload_audit_logs_to_s3():
 			continue
 
 
+@skip_if_resource_deletion_blocked
 def delete_mariadb_binlog_for_archived_servers():
 	if frappe.db.get_single_value("Press Settings", "disable_binlog_indexer_service"):
 		return
@@ -3231,15 +3246,17 @@ def process_purge_binlogs_by_size_limit_job_update(job: AgentJob):
 
 
 def previous_binlog_purge_job_status(job: AgentJob) -> str | None:
+	# Purges run hourly. Without a lower bound, a server with no earlier purge scans the whole table.
 	return frappe.db.get_value(
 		"Agent Job",
-		{
-			"job_type": job.job_type,
-			"server_type": job.server_type,
-			"server": job.server,
-			"status": ("in", ("Success", "Failure")),
-			"creation": ("<", job.creation),
-		},
+		[
+			["job_type", "=", job.job_type],
+			["server_type", "=", job.server_type],
+			["server", "=", job.server],
+			["status", "in", ("Success", "Failure")],
+			["creation", ">", frappe.utils.add_to_date(job.creation, hours=-3)],
+			["creation", "<", job.creation],
+		],
 		"status",
 		order_by="creation desc",
 	)

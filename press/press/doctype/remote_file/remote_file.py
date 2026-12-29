@@ -15,8 +15,13 @@ from frappe.utils import cstr
 from frappe.utils.password import get_decrypted_password
 
 from press.access.utils import is_outside_employee, refuse_backup_download
+from press.press.doctype.backup_bucket.backup_bucket import get_bucket_credentials
 from press.press.doctype.site_activity.site_activity import log_site_activity
 from press.utils import ssrf
+from press.utils.resource_deletion import (
+	ensure_resource_deletion_allowed,
+	skip_if_resource_deletion_blocked,
+)
 
 if TYPE_CHECKING:
 	from collections.abc import Iterable
@@ -91,13 +96,15 @@ def poll_file_statuses():
 		},
 	]
 
-	for b in frappe.get_all("Backup Bucket", ["bucket_name", "region"]):
+	for b in frappe.get_all("Backup Bucket", ["bucket_name", "region", "endpoint_url"]):
+		access_key_id, secret_access_key = get_bucket_credentials(b["bucket_name"])
 		buckets.append(
 			{
 				"name": b["bucket_name"],
 				"region": b["region"],
-				"access_key_id": aws_access_key,
-				"secret_access_key": aws_secret_key,
+				"endpoint_url": b["endpoint_url"],
+				"access_key_id": access_key_id,
+				"secret_access_key": secret_access_key,
 			}
 		)
 
@@ -120,6 +127,7 @@ def poll_file_statuses_from_bucket(bucket):
 		aws_access_key_id=bucket["access_key_id"],
 		aws_secret_access_key=bucket["secret_access_key"],
 		region_name=bucket["region"],
+		endpoint_url=bucket.get("endpoint_url"),
 	)
 
 	available_files = set()
@@ -154,11 +162,15 @@ def poll_file_statuses_from_bucket(bucket):
 	for files in chunk(set_to_available, 1000):
 		frappe.db.set_value(doctype, {"name": ("in", files)}, "status", "Available")
 
-	# Delete s3 files that are not tracked with Remote Files
 	remote_file_paths = set(file["file_path"] for file in remote_files)
-	file_only_on_s3 = available_files - remote_file_paths
-	delete_s3_files({bucket["name"]: list(file_only_on_s3)})
+	delete_untracked_s3_files(bucket["name"], available_files - remote_file_paths)
 	frappe.db.commit()
+
+
+@skip_if_resource_deletion_blocked
+def delete_untracked_s3_files(bucket_name: str, file_paths: set[str]):
+	"""Delete s3 files that are not tracked with Remote Files"""
+	delete_s3_files({bucket_name: list(file_paths)})
 
 
 def delete_remote_backup_objects(remote_files):
@@ -270,14 +282,8 @@ class RemoteFile(Document):
 				"Press Settings", "Press Settings", "remote_secret_access_key"
 			)
 
-		elif self.bucket:
-			access_key_id = frappe.db.get_single_value("Press Settings", "offsite_backups_access_key_id")
-			secret_access_key = get_decrypted_password(
-				"Press Settings", "Press Settings", "offsite_backups_secret_access_key"
-			)
-
 		else:
-			return None
+			access_key_id, secret_access_key = get_bucket_credentials(self.bucket)
 
 		region = frappe.db.get_single_value("Press Settings", "backup_region")
 		endpoint_url = None
@@ -331,6 +337,8 @@ class RemoteFile(Document):
 
 	@frappe.whitelist()
 	def delete_remote_object(self):
+		ensure_resource_deletion_allowed(_("Backups"))
+
 		self.db_set("status", "Unavailable")
 		return self.s3_client.delete_object(
 			Bucket=self.bucket or frappe.db.get_single_value("Press Settings", "remote_uploads_bucket"),
@@ -415,22 +423,27 @@ def delete_s3_files(buckets):
 
 	from press.utils import chunk
 
-	press_settings = frappe.get_single("Press Settings")
+	ensure_resource_deletion_allowed(_("Backups"))
+
 	for bucket_name in buckets:
-		bucket_endpoint_url = frappe.db.get_value("Backup Bucket", bucket_name, "endpoint_url")
-		region = press_settings.backup_region
-		endpoint_url = f"https://s3.{region}.amazonaws.com" if region else "https://s3.amazonaws.com"
-		if bucket_endpoint_url:
-			endpoint_url = bucket_endpoint_url
+		row = (
+			frappe.db.get_value("Backup Bucket", bucket_name, ["endpoint_url", "region"], as_dict=True) or {}
+		)
+		# Rukn: a bucket without an endpoint URL uses its region's S3 endpoint, not us-east-1
+		region = row.get("region") or frappe.db.get_single_value("Press Settings", "backup_region")
+		endpoint_url = row.get("endpoint_url") or (
+			f"https://s3.{region}.amazonaws.com" if region else "https://s3.amazonaws.com"
+		)
 		if "s3.me-south-1.amazonaws.com" in endpoint_url:
 			continue
 
+		access_key_id, secret_access_key = get_bucket_credentials(bucket_name)
 		s3 = resource(
 			"s3",
-			aws_access_key_id=press_settings.offsite_backups_access_key_id,
-			aws_secret_access_key=press_settings.get_password(
-				"offsite_backups_secret_access_key", raise_exception=False
-			),
+			aws_access_key_id=access_key_id,
+			aws_secret_access_key=secret_access_key,
+			# A regional endpoint, like OCI's, only accepts requests signed for its region
+			region_name=row.get("region") if row.get("endpoint_url") else region,
 			endpoint_url=endpoint_url,
 		)
 		bucket = s3.Bucket(bucket_name)

@@ -7,11 +7,14 @@
   roles:
     - role: nat_iptables
     - role: essentials
-    - role: block_sctp
+    - role: block_kernel_modules
+    - role: block_tls
     - role: user
     - role: nginx
     - role: agent
     - role: mount
+    - role: restore_agent_directory
+    - role: agent_volume
     - role: bench
     - role: docker
     - role: node_exporter
